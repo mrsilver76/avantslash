@@ -2,7 +2,7 @@
 
 ############################################################################
 # AvantSlash
-my $version = "4.21";
+my $version = "4.22";
 
 # Copyright (c) Richard Lawrence and Han-Kwang Nienhuys 2000-2026
 ############################################################################
@@ -46,6 +46,8 @@ use Cwd;
 use Encode;
 use HTML::Entities;
 use MIME::Base64;
+use JSON::PP;
+use Time::Local ();
 
 # Change directory
 
@@ -87,6 +89,12 @@ my %cache_life_min = (
 # Global variables
 my $first_js = 1;                  # static variable for javascript output
 
+# Slashdot story pages can't be fetched by scripts, so comments are loaded
+# using the discussion ID. This file remembers the ID (and title, summary etc.)
+# of each story seen, so they still open after leaving the RSS feed.
+my $story_map_file = "cache/storymap.json";
+my $story_map_max  = 1000;    # number of stories to remember
+
 my %timeouts = ("slashdot", 30, "avantslash", 8);    # in seconds
 
 # %prefs uses same keys as configuration file, but obligatory lowercase
@@ -117,7 +125,8 @@ my %prefs = qw(soylent 0
   demo_mode 0
 );
 
-my $as_user_agent = "Mozilla/5.0 (Linux; rv:53.0) Gecko/53.0 Firefox/53.0)";
+# say who we are: Cloudflare challenges requests that pretend to be an old browser
+my $as_user_agent = "AvantSlash/$version";
 
 # override settings in demo mode (also demo_mode!)
 my %demo_settings = qw(
@@ -1071,6 +1080,562 @@ sub parse_comments_soylent
 
 # parse comments
 sub parse_comments_slashdot
+{
+    # get_html leaves the page empty if nothing usable could be fetched
+    if ($page eq "")
+    {
+        return show_comments_unavailable();
+    }
+
+    # polls are still read from the HTML page
+    if (cgi_param("comments") !~ m!poll!)
+    {
+        return parse_discussion_slashdot();
+    }
+
+    return parse_poll_slashdot();
+}
+
+# display the comments of a story, or a single comment thread, using the
+# reply from Slashdot's ajax.pl
+sub parse_discussion_slashdot
+{
+    my $urldata = cgi_param("comments");
+    $urldata =~ s![^\d/,]!!g;
+
+    my $thread_mode = 0;
+    my $thr_cid     = 0;
+    my $disc_id     = "";
+    my $path        = "";
+    my $info        = {};
+    my $map         = load_story_map();
+
+    if ($urldata =~ m!^(\d+),(\d+)$!)
+    {
+        $thread_mode = 1;
+        ($disc_id, $thr_cid) = ($1, $2);
+
+        # find the story that this discussion belongs to, if we know it
+        ($path) = grep { ($map->{$_}{sid} || "") eq $disc_id } keys(%$map);
+        $path = "" if (!defined($path));
+    }
+    elsif ($urldata =~ m!(\d\d/\d\d/\d\d/\d+)!)
+    {
+        $path = $1;
+    }
+    $info = $map->{$path} if ($path ne "" && $map->{$path});
+    $disc_id = $info->{sid} || "" if (!$disc_id);
+
+    my ($Rcomments, $Rorder, $Rparent, $Rpoints) = parse_comments_reply($page);
+
+    # walk the tree in thread order; list of [cid, depth]
+    my %children;
+    foreach my $cid (@$Rorder)
+    {
+        my $pid = $Rparent->{$cid} || 0;
+        $pid = 0 if (!exists($Rcomments->{$pid}));
+        push(@{ $children{$pid} }, $cid);
+    }
+    my @todo;
+    if ($thr_cid)
+    {
+        @todo = ([ $thr_cid, 0 ]) if (exists($Rcomments->{$thr_cid}));
+    }
+    else
+    {
+        @todo = map { [ $_, 0 ] } @{ $children{0} || [] };
+    }
+    my @thread;
+    while (@todo)
+    {
+        my ($cid, $depth) = @{ shift(@todo) };
+        push(@thread, [ $cid, $depth ]);
+        unshift(@todo, map { [ $_, $depth + 1 ] } @{ $children{$cid} || [] });
+    }
+
+    my $story_title = $info->{title} || "Comments";
+    my $title       = $story_title;
+    my $thr_title   = "($story_title)";
+    if ($thread_mode && @thread && $thr_cid)
+    {
+        my %c       = parse_one_comment($thr_cid, $Rcomments->{$thr_cid});
+        my $subject = $c{title};
+        $thr_title = "$subject $thr_title";
+        $title     = $subject if (!$info->{title});
+    }
+
+    show_header($title);
+
+    print "<div class=\"item\">\n";
+    print "<h2>$title</h2>\n";
+    print "<div class=\"subtitle\">\n";
+    if ($thread_mode)
+    {
+        print "Showing comment thread.";
+        print " (<a href=\"$self_url?comments=$path\">original story</a>)" if ($path ne "");
+        print "\n</div>\n";
+    }
+    else
+    {
+        if ($prefs{"ap_show_posted_by"} && $info->{posted})
+        {
+            my $posted = $info->{posted};
+            $posted =~ s!( on )(.*[AP]M)!$1.reformat_time($2)!e;
+            print "$posted\n";
+        }
+        print "<div>$info->{dept}</div>\n" if ($prefs{"ap_show_department"} && $info->{dept});
+        print "</div>\n";
+        if ($prefs{"ap_show_story"} && $info->{story})
+        {
+            my $story = $info->{story};
+            cleanup_message(\$story);
+            my $story_link = "";
+            if ($info->{link})
+            {
+                $story_link = "\n<div class='storylink'>[Story at <a href='$info->{link}'>$info->{linktext}</a>]</div>";
+            }
+            print "$story$story_link<br>\n";
+        }
+    }
+
+    # Show the threshold change options
+    if ($prefs{"ap_threshold_options"})
+    {
+        print "<div class=\"subtitle toppad\">\nShowing comments at threshold " . $prefs{"threshold"};
+        if (!$prefs{"no_compressed_comments"} && $prefs{"compressed_characters"} && $prefs{"threshold"} >= 2)
+        {
+            print " and summaries at " . ($prefs{"threshold"} - 1);
+        }
+        print(".\n");
+        print(  "<form method='GET' action='$self_url'>\n"
+              . "<input type=hidden name=comments value='$urldata'>\n"
+              . "Change to: "
+              . "<select name='threshold'  onchange='this.form.submit()'>\n");
+        foreach my $num (0 .. 5)
+        {
+            my $selected = ($prefs{"threshold"} == $num) ? " selected" : "";
+            print(" <option$selected value='$num'>&nbsp;$num&nbsp;</option>\n");
+        }
+        print "</select></form>\n</div>";
+    }
+    print("</div><!--item-->\n\n\n");
+
+    my $current_title = "<blah>";
+    my $j             = 0;
+    foreach my $entry (@thread)
+    {
+        my ($cid, $depth) = @$entry;
+        last if ($j > $prefs{"max_comments"});
+
+        my %c = parse_one_comment($cid, $Rcomments->{$cid});
+        my $score_num = defined($c{score_num}) ? $c{score_num} : ($Rpoints->{$cid} || 0);
+        my $score     = $c{score} ne "" ? $c{score} : $score_num;
+        my $sid       = $c{sid} || $disc_id;
+        next if ($score_num < $prefs{"threshold"} - 1);
+
+        if ($first_js)
+        {
+            print_expand_js($sid);
+        }
+
+        my $message    = $c{message};
+        my $msg_length = length(remove_tags($message));
+        cleanup_message(\$message);
+
+        my $msg_html = "";
+        if ($score_num >= $prefs{"threshold"})
+        {
+            # heuristics to decide whether to add a '[thread]' link
+            my $title_nore = $c{title};
+            $title_nore =~ s!^Re:\s*!!;
+            my $add_thread_link = $prefs{'extra_links'};
+            if ($title_nore ne "" && $title_nore ne $current_title)
+            {
+                $add_thread_link = 1;
+                $current_title   = $title_nore;
+            }
+            ajaxify_message(\$message, $cid, $sid) if ($c{truncated});
+            $msg_html = format_msg($c{title}, $score, $c{author}, $message, $msg_length, 0, $cid, $sid, $add_thread_link);
+        }
+        elsif (!$prefs{"no_compressed_comments"})
+        {
+            $msg_html = format_msg_abbrev($c{title}, $score, $c{author}, $message, $msg_length, $cid, $sid);
+            $j += 0.25;    # abbreviated messages count as less
+        }
+
+        if ($msg_html ne "")
+        {
+            embed_div_inX($depth, \$msg_html);
+            print("$msg_html\n\n");
+            ++$j;
+        }
+    }
+
+    if ($thr_cid && !@thread)
+    {
+        print "<p><small><b>This comment was not found in the discussion.</b></small></p>";
+    }
+    elsif ($j == 0)
+    {
+        print "<p><small><b>There are no comments rated $prefs{threshold} or higher.</b></small></p>";
+    }
+    elsif ($j > $prefs{"max_comments"})
+    {
+        print "<p><small><b>Only the first " . $prefs{"max_comments"} . " comments are shown here.</b></small></p><hr>";
+    }
+    status_message(1);
+    if ($thread_mode)
+    {
+        print_bookmark_link($thr_title);
+    }
+    my $extra_footer_html = "";
+    if (!$prefs{'extra_links'})
+    {
+        $extra_footer_html =
+          "<a href=\"$self_url?comments=$urldata\&amp;threshold=$prefs{threshold}\&amp;xlinks=1\">" . "[Show extra thread/reply links]</a><br>";
+    }
+    print_ckupdate_js();
+    show_footer(0, $extra_footer_html);
+}
+
+# shown when comments could not be fetched from Slashdot
+sub show_comments_unavailable
+{
+    my $urldata = cgi_param("comments");
+    $urldata =~ s![^\d/,pol]!!g;
+
+    my $url = "https://slashdot.org/";
+    if ($urldata =~ m!^(\d+),(\d+)$!)
+    {
+        $url .= "comments.pl?sid=$1&amp;cid=$2";
+    }
+    elsif ($urldata =~ m!(\d\d/\d\d/\d\d/\d+)!)
+    {
+        $url .= "story/$1/";
+    }
+    elsif ($urldata =~ m!(poll/\d+)!)
+    {
+        $url .= "$1/";
+    }
+
+    my $reason = $fetch_info{'error'} || "Slashdot blocked the request or sent an empty reply.";
+
+    show_header("Comments unavailable", 0);
+    print(  "<div class='error'>\n"
+          . "Could not load these comments. $reason<br>\n"
+          . "<a href=\"$url\">Read it on slashdot.org</a>\n"
+          . "</div>\n");
+    show_footer(0);
+}
+
+# output the javascript used by the [expand] links
+sub print_expand_js
+{
+    my $sid = shift;
+    my $js  = file_contents('expandmsg.js');
+    $js =~ s!<--.*?-->!!g;
+    $js =~ s!<SID>!$sid!;
+    $js =~ s!<SELF_URL>!$self_url!g;
+    $js =~ s!<THRESHOLD>!$prefs{'threshold'}!g;
+    print("<script type=\"text/javascript\">" . $js . "</script>\n");
+    $first_js = 0;
+}
+
+# does this look like a reply from ajax.pl containing comments?
+sub is_comments_reply
+{
+    my $text = shift;
+    return $text =~ m!^\s*\{! && $text =~ m!\bhtml(_append_substr)?\s*:\s*\{!;
+}
+
+# is this something that shouldn't be used or cached?
+sub is_useless_reply
+{
+    my ($text, $type, $is_discussion) = @_;
+    return 1 if (is_challenge_page($text));
+    return !is_comments_reply($text) if ($is_discussion);
+
+    # a single comment: the reply must include the comment itself
+    return !(is_comments_reply($text) && $text =~ m!\bcomment_\d+\s*:!) if ($type eq "ajax");
+    return 0;
+}
+
+# is this a Cloudflare challenge page rather than real content?
+sub is_challenge_page
+{
+    my $text = shift;
+    return $text =~ m!<title>Just a moment\.\.\.</title>!i;
+}
+
+# decode the contents of a javascript string literal
+sub js_unescape
+{
+    my $x = shift;
+    my %esc = ("n", "\n", "t", "\t", "r", "\r");
+    $x =~ s{\\(?:u([0-9A-Fa-f]{4})|(.))}
+           {defined($1) ? Encode::encode_utf8(chr(hex($1))) : (exists($esc{$2}) ? $esc{$2} : $2)}ges;
+    return $x;
+}
+
+# parse the reply from ajax.pl, which is a javascript object literal.
+# return (\%html_by_cid, \@cids_in_order, \%parent_by_cid, \%points_by_cid)
+sub parse_comments_reply
+{
+    my $reply = shift;
+    my (%html, @order, %parent, %points);
+
+    while ($reply =~ m!\bcomment_(\d+)\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"!gs)
+    {
+        my ($cid, $str) = ($1, $2);
+        $html{$cid} = js_unescape($str);
+    }
+
+    if ($reply =~ m!\bnew_cids_order\s*:\s*\[([\d,\s]*)\]\s*,\s*new_cids_data\s*:(.*)$!s)
+    {
+        my ($cids, $data) = ($1, $2);
+        my @cids = ($cids =~ m!(\d+)!g);
+
+        # remove strings (subjects) so they can't confuse the matching
+        $data =~ s!"[^"\\]*(?:\\.[^"\\]*)*"!""!gs;
+        my @objects = ($data =~ m!\{([^{}]*\bpid\s*:[^{}]*)\}!g);
+
+        for (my $i = 0 ; $i < @cids && $i < @objects ; $i++)
+        {
+            $parent{ $cids[$i] } = $1 if ($objects[$i] =~ m!\bpid\s*:\s*(\d+)!);
+            $points{ $cids[$i] } = $1 if ($objects[$i] =~ m!\bpoints\s*:\s*(-?\d+)!);
+        }
+        @order = grep { exists($html{$_}) } @cids;
+    }
+
+    # anything not listed goes at the end, oldest first
+    my %listed = map { $_ => 1 } @order;
+    push(@order, grep { !$listed{$_} } sort { $a <=> $b } keys(%html));
+
+    return (\%html, \@order, \%parent, \%points);
+}
+
+# extract the parts of one comment from its HTML.
+# return hash with title, score, score_num, author, sid, message, truncated
+sub parse_one_comment
+{
+    my ($cid, $html) = @_;
+    my %c = (title => "", score => "", score_num => undef, author => "", sid => "", message => "", truncated => 0);
+
+    $html = replace_broken_utf8($html);
+
+    if ($html =~ m!id="comment_link_$cid"[^>]*>(.*?)</a>!s)
+    {
+        $c{title} = remove_tags($1);
+    }
+    if ($html =~ m!comments\.pl\?sid=(\d+)&(?:amp;)?cid=$cid\b!)
+    {
+        $c{sid} = $1;
+    }
+    if ($html =~ m!id="comment_score_$cid"[^>]*>(.*?)</h4>!s)
+    {
+        my $score = remove_tags($1);
+        if ($score =~ m!Score:\s*((-?\d+)[^)]*)\)!)
+        {
+            ($c{score}, $c{score_num}) = ($1, $2);
+        }
+    }
+    if ($html =~ m!<div class="details">(.*?)(?:<div class="commentBody"|$)!s)
+    {
+        my $author = remove_tags($1);
+        $author =~ s!\s+! !g;
+        $author =~ s!^ !!;
+        $author =~ s!([0-9][AP]M).*$!$1!;
+        $author =~ s! ?writes:!!;
+        $c{author} = "Posted $author";
+    }
+    if ($html =~ m!<div id="comment_body_$cid">(.*?)(?:<div class="commentSub|$)!s)
+    {
+        my $body = $1;
+        $body =~ s!(?:\s*</div>){2}\s*$!!;    # close of comment_body, commentBody
+        $body =~ s!<(script|style|iframe)\b.*?</\1>!!gis;
+        $body =~ s!<div [^>]*class="sig".*!!s;
+        $body =~ s!\s+! !g;
+
+        # change quote divs to <blockquote>; they can be nested
+        my @isquote;
+        $body =~ s{(<div\b[^>]*>|</div>)}
+        {
+            my $tag = $1;
+            if ($tag eq "</div>")
+            {
+                pop(@isquote) ? "</blockquote>" : "";
+            }
+            else
+            {
+                push(@isquote, ($tag =~ /class="quote"/) ? 1 : 0);
+                $isquote[-1] ? "<blockquote>" : "";
+            }
+        }ge;
+
+        if ($body =~ s!<a [^>]*>\s*Read the rest of this comment[^<]*</a>!!i)
+        {
+            $c{truncated} = 1;
+        }
+        $c{message} = remove_tags_except_basic($body);
+    }
+    return %c;
+}
+
+#### map of story to discussion ID (slashdot) ####
+
+sub load_story_map
+{
+    open(my $fh, "<", $story_map_file) || return {};
+    local $/;
+    my $json = <$fh>;
+    close($fh);
+    my $map = eval { JSON::PP->new->decode($json) };
+    return (ref($map) eq "HASH") ? $map : {};
+}
+
+sub save_story_map
+{
+    my ($map, $keep) = @_;
+
+    # forget the oldest stories (but not the one being looked at)
+    my @paths = sort { $b cmp $a } grep { !defined($keep) || $_ ne $keep } keys(%$map);
+    if (@paths > $story_map_max)
+    {
+        delete(@{$map}{ @paths[ $story_map_max .. $#paths ] });
+    }
+
+    # write to a temporary file first so readers never see half a file
+    my $tmp = "$story_map_file.$$";
+    open(my $fh, ">", $tmp) || return;
+    print($fh JSON::PP->new->ascii->canonical->encode($map));
+    close($fh);
+    rename($tmp, $story_map_file) || unlink($tmp);
+}
+
+# add the stories in the RSS feed and on the front page to the map.
+# argument: front page HTML (optional, otherwise the cached copy is used)
+# return the updated map
+sub update_story_map
+{
+    my $front = shift;
+    if (!defined($front))
+    {
+        $front = "";
+        if (open(my $fh, "<", "cache/main.html"))
+        {
+            local $/;
+            $front = <$fh>;
+            close($fh);
+        }
+    }
+
+    my $ua = new LWP::UserAgent;
+    $ua->agent($as_user_agent);
+    $ua->timeout($timeouts{'avantslash'});
+    my $res = $ua->get("https://slashdot.org/slashdot.rss");
+
+    my $map = load_story_map();
+
+    # front page last, as its details are better than those in the feed
+    my @sources;
+    push(@sources, parse_feed_stories($res->content)) if ($res->is_success);
+    push(@sources, parse_front_stories($front));
+
+    foreach my $stories (@sources)
+    {
+        foreach my $path (keys(%$stories))
+        {
+            $map->{$path} = { %{ $map->{$path} || {} }, %{ $stories->{$path} } };
+        }
+    }
+    save_story_map($map);
+    return $map;
+}
+
+# return hash ref of story path => details, from the RSS feed
+sub parse_feed_stories
+{
+    my $feed = shift;
+    my %stories;
+
+    # the feed claims to be ISO-8859-1; convert to UTF-8 if it really is
+    my $probe = $feed;
+    if (!eval { Encode::decode('UTF-8', $probe, Encode::FB_CROAK); 1 })
+    {
+        $feed = Encode::encode_utf8(Encode::decode('ISO-8859-1', $feed));
+    }
+
+    while ($feed =~ m!<item rdf:about="[^"]*/story/(\d\d/\d\d/\d\d/\d+)/[^"]*">(.*?)</item>!gs)
+    {
+        my ($path, $item) = ($1, $2);
+
+        # discussion ID is in the URL of an iframe inside the description
+        next if ($item !~ m!slashdot-it\.pl\?op=discuss(?:&amp;|&)+(?:amp;)?id=(\d+)!);
+        my %s = (sid => $1);
+
+        $s{title} = replace_broken_utf8($1) if ($item =~ m!<title>(.*?)</title>!s);
+        $s{dept}  = "from the $1 dept." if ($item =~ m!<slash:department>([^<]+)</slash:department>!);
+        if ($item =~ m!<dc:creator>([^<]+)</dc:creator>!)
+        {
+            $s{posted} = "Posted by $1";
+        }
+        if ($s{posted} && $item =~ m!<dc:date>(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)\+00:00</dc:date>!)
+        {
+            # write it the way Slashdot does (local time is Slashdot time)
+            my $t = Time::Local::timegm($6, $5, $4, $3, $2 - 1, $1);
+            my @tm = localtime($t);
+            my $apm = ($tm[2] < 12) ? "AM" : "PM";    # %p is lower case in some locales
+            $s{posted} .= strftime(" on %A %B %d, %Y \@%I:%M", @tm) . $apm;
+        }
+        if ($item =~ m!<description>(.*?)(?:&lt;p&gt;&lt;(?:div|a)\b|</description>)!s)
+        {
+            my $story = $1;
+            $story =~ s!&lt;.*?&gt;!!gs;
+            $story =~ s!\s*\n\s*\n\s*!<p>!g;
+            $s{story} = replace_broken_utf8($story);
+        }
+        $stories{$path} = \%s;
+    }
+    return \%stories;
+}
+
+# return hash ref of story path => details, from the front page HTML
+sub parse_front_stories
+{
+    my $html = shift;
+    my %stories;
+
+    while ($html =~ m!<article\b[^>]*>(.*?)</article>!gs)
+    {
+        my $article = $1;
+        $article =~ s!\s+! !g;
+        next if ($article !~ m!<span id="title-\d+"[^>]*> ?<a [^>]*href="[^"]*/story/(\d\d/\d\d/\d\d/\d+)/[^"]*"[^>]*>(.*?)</a>!);
+        my $path = $1;
+        my %s    = (title => replace_broken_utf8(remove_tags($2)));
+
+        if ($article =~ m!<a class="story-sourcelnk" href="([^"']*)"[^>]*>(.*?)</a>!)
+        {
+            ($s{link}, $s{linktext}) = ($1, remove_tags($2));
+            $s{linktext} =~ s![\(\) ]!!g;
+        }
+        if ($article =~ m!<span class="story-byline">(.*?)(from the .*? dept\.)!)
+        {
+            my ($posted, $dept) = (remove_tags($1), remove_tags($2));
+            $posted =~ s!\s+! !g;
+            $posted =~ s!^ | $!!g;
+            @s{ "posted", "dept" } = ($posted, $dept);
+        }
+        if ($article =~ m!<div id="text-\d+"[^>]*>(.*?)<(?:aside|footer)\b!)
+        {
+            $s{story} = replace_broken_utf8(remove_tags_except_basic($1));
+        }
+        $stories{$path} = \%s;
+    }
+    return \%stories;
+}
+
+# parse a poll (read from its HTML page)
+sub parse_poll_slashdot
 {
     my $thread_mode = 0;
     my $is_poll     = (cgi_param("comments") =~ m!poll!);
@@ -2254,20 +2819,7 @@ sub embed_div_inX
 sub ajaxify_message
 {
     my ($Rmsg, $cid, $sid) = @_;
-    my $expand_html;
-    if ($prefs{'soylent'})
-    {
-        # SoylentNews' comments.pl isn't behind Cloudflare, so the AJAX-loaded
-        # [expand] link (see expandmsg.js) still works there.
-        $expand_html = " <a href='#' id=\"x$cid\" onclick='return load_comment($cid)'>[expand]</a>";
-    }
-    else
-    {
-        # Slashdot moved comments.pl behind Cloudflare, which blocks this kind
-        # of server-side fetch, so link straight to Slashdot instead.
-        my $url = "https://slashdot.org/comments.pl?sid=$sid&amp;cid=$cid";
-        $expand_html = "...<b>[truncated, read <a href=\"$url\" target=\"_blank\">here</a>]</b>";
-    }
+    my $expand_html = " <a href='#' id=\"x$cid\" onclick='return load_comment($cid)'>[expand]</a>";
     if ($$Rmsg =~ s!<EXPAND>!$expand_html!)
     {
         # done...
@@ -2301,6 +2853,18 @@ sub parse_ajax_comment
     my $rawhtml = $page;
     print("Vary: Referer\n");    # because xlinks query parameter should be inherited
     print_content_type_html();
+
+    if (!$prefs{'soylent'})
+    {
+        # print nothing on failure; the javascript then offers a retry
+        my ($Rcomments) = parse_comments_reply($rawhtml);
+        return if (!$cid || !exists($Rcomments->{$cid}));
+        my %c = parse_one_comment($cid, $Rcomments->{$cid});
+        my $body = $c{message};
+        cleanup_message(\$body);
+        print(format_msg($c{title}, $c{score}, $c{author}, $body, 0, 0, $cid, $sid, 0));
+        return;
+    }
 
     # de-escape all the javascript stuff
     $rawhtml =~ s!\\\"!\"!g;
@@ -2738,6 +3302,9 @@ sub get_html_slashdot
 
     $$Rhtml = "";
 
+    # comments of stories and threads are fetched from ajax.pl, not as HTML
+    my $is_discussion = ($type eq "comments" && $urldata !~ m!^poll!);
+
     # construct cache filename and check from cache
     my $cache_fn = "not_cached";
     if ($prefs{enable_local_cache})
@@ -2745,6 +3312,12 @@ sub get_html_slashdot
         $cache_fn = $urldata ? "$type-$urldata.html" : "$type.html";
         $cache_fn = sanitize_string_noslash($cache_fn);
         get_file_from_cache($Rhtml, $cache_fn);
+
+        # ignore anything useless that has ended up in the cache
+        if (is_useless_reply($$Rhtml, $type, $is_discussion))
+        {
+            $$Rhtml = "";
+        }
     }
 
     # not found in cache: construct URL and fetch over HTTP (and store in cache)
@@ -2760,15 +3333,10 @@ sub get_html_slashdot
                 # http://slashdot.org/poll/nnnn/
                 $slashdot_url = "https://slashdot.org/$urldata";
             }
-            elsif ($urldata =~ m!^(\d+),(\d+)$!)
-            {
-                # http://slashdot.org/comments.pl?sid=nnnn&cid=mmmm
-                $slashdot_url = "https://slashdot.org/comments.pl?sid=$1\&cid=$2";
-            }
             else
             {
-                # http://slashdot.org/story/aa/bb/cc/zzzzzzz/ (last slash required when /. is in maintenance mode)
-                $slashdot_url = "https://slashdot.org/story/$urldata/";
+                # stories and threads use POST; handled separately
+                $slashdot_url = "https://slashdot.org/ajax.pl";
             }
         }
         elsif ($type eq "issue" || $type eq "issuedate")
@@ -2820,13 +3388,31 @@ sub get_html_slashdot
         {
             fetch_http_ajax($Rhtml, $urldata, $timeout);
         }
+        elsif ($is_discussion)
+        {
+            fetch_discussion($Rhtml, $urldata, $timeout);
+        }
         else
         {
             fetch_http_get($Rhtml, $slashdot_url, $timeout);
         }
 
-        # and store back into cache
-        $prefs{enable_local_cache} && store_file_in_cache($Rhtml, $cache_fn);
+        # never keep a challenge page or a useless reply
+        if (is_useless_reply($$Rhtml, $type, $is_discussion))
+        {
+            $$Rhtml = "";
+        }
+        elsif ($prefs{enable_local_cache})
+        {
+            # and store back into cache
+            store_file_in_cache($Rhtml, $cache_fn);
+        }
+
+        # note the discussion IDs of new stories while they're still in the feed
+        if ($type eq "main" && $$Rhtml ne "")
+        {
+            update_story_map($$Rhtml);
+        }
     }
 
     if ($$Rhtml =~ m!AVANTSLASH_URL=(https?://\S+)$!)
@@ -2838,7 +3424,8 @@ sub get_html_slashdot
         $fetch_info{'statuscode'} = $1;
     }
 
-    if ($type ne "ckupdate" && $type ne "rss")
+    # correct_formatting would damage the replies from ajax.pl
+    if ($type ne "ckupdate" && $type ne "rss" && $type ne "ajax" && !$is_discussion)
     {
         correct_formatting($Rhtml);
     }
@@ -2879,15 +3466,97 @@ sub fetch_http_get
     $$Rhtml = $res->content . "\nAVANTSLASH_URL=$url\n";
 }
 
-# fetch AJAX data over HTTP, using POST method
-# fetch URL over HTTP; store resulting raw html data in string ref.
+# POST a request to Slashdot's ajax.pl; store the reply in string ref,
+# or an empty string if the request failed.
+sub post_slashdot_ajax
+{
+    my ($Rhtml, $content, $timeout) = @_;
+    my $url = "https://slashdot.org/ajax.pl";
+
+    my $ua = new LWP::UserAgent;
+    $ua->agent($as_user_agent);
+    my $req = new HTTP::Request POST => $url;
+    $req->header("Referer"      => "https://slashdot.org/");
+    $req->content_type("application/x-www-form-urlencoded");
+    $req->content($content);
+
+    local $SIG{ALRM} = sub { fatal_error("TIMEOUT"); };
+    alarm($timeout);
+    $fetch_info{pagedate} = time();    # global variable
+    my $res = $ua->request($req);
+    alarm(0);
+
+    $$Rhtml = ($res->is_success && $res->content ne "") ? $res->content . "\nAVANTSLASH_URL=$url\n" : "";
+}
+
+# add a story that is in neither the feed nor the front page to the map,
+# using its own page. return the map
+sub add_story_from_page
+{
+    my $path = shift;
+
+    my $ua = new LWP::UserAgent;
+    $ua->agent($as_user_agent);
+    $ua->timeout($timeouts{'avantslash'});
+    my $res = $ua->get("https://slashdot.org/story/$path/");
+
+    my $map = load_story_map();
+    if ($res->is_success && $res->content =~ m!D2\.discussion_id\((\d+)\)!)
+    {
+        my $sid     = $1;
+        my $details = parse_front_stories($res->content)->{$path} || {};
+        $map->{$path} = { %{ $map->{$path} || {} }, %$details, sid => $sid };
+        save_story_map($map, $path);
+    }
+    return $map;
+}
+
+# fetch all comments of a discussion.
+# argument urldata is a story path (aa/bb/cc/zzzzzzz) or "discussion_id,cid"
+sub fetch_discussion
+{
+    my ($Rhtml, $urldata, $timeout) = @_;
+    my $disc_id = "";
+
+    $fetch_info{pagedate} = time();
+    if ($urldata =~ m!^(\d+),(\d+)$!)
+    {
+        $disc_id = $1;
+    }
+    elsif ($urldata =~ m!(\d\d/\d\d/\d\d/\d+)!)
+    {
+        my $path = $1;
+        my $map  = load_story_map();
+        $map     = update_story_map() if (!$map->{$path} || !$map->{$path}{sid});
+        $map     = add_story_from_page($path) if (!$map->{$path} || !$map->{$path}{sid});
+        $disc_id = $map->{$path}{sid} if ($map->{$path} && $map->{$path}{sid});
+    }
+
+    if (!$disc_id)
+    {
+        $$Rhtml = "";
+        $fetch_info{'error'} = "Could not find the discussion ID of this story.";
+        return;
+    }
+
+    post_slashdot_ajax($Rhtml,
+        "op=comments_fetch&fetch_all=1&d2_seen=1&threshold=-1&highlightthresh=-1&discussion_id=$disc_id&abbreviated=&pieces=", $timeout);
+}
+
+# fetch AJAX data (a single comment) over HTTP
+# store resulting raw data in string ref.
 sub fetch_http_ajax
 {
-    my ($Rhtml, $urldata) = @_;
+    my ($Rhtml, $urldata, $timeout) = @_;
     if ($urldata =~ m!([0-9]+),\s*([0-9]+)!)
     {
         my $cid       = $1;
         my $sid       = $2;
+        if (!$prefs{'soylent'})
+        {
+            post_slashdot_ajax($Rhtml, "op=comments_fetch&cids=$cid&discussion_id=$sid&abbreviated=&pieces=", $timeout);
+            return;
+        }
         my $threshold = $prefs{'threshold'} - 1;
         if ($threshold < -1)
         {
@@ -2896,7 +3565,7 @@ sub fetch_http_ajax
         my $ua = new LWP::UserAgent;
         $ua->agent($as_user_agent);
         my $req;
-        my $site    = $prefs{'soylent'} ? "https://soylentnews.org" : "https://slashdot.org";
+        my $site    = "https://soylentnews.org";
         my $req_url = "$site/comments.pl?sid=$sid&cid=$cid&threshold=$threshold";
         $req = new HTTP::Request(GET => $req_url);
         $req->header("Referer" => "$site/");
@@ -2932,6 +3601,7 @@ sub purge_cache
     my @files = glob("cache/$pattern");
     foreach my $thisfile (@files)
     {
+        next if ($thisfile eq $story_map_file);
         my $age     = (stat("$thisfile"))[9];
         my $max_age = ($maxage_force ? $maxage_force : $prefs{"cache_timeout"}) * ONE_MINUTE;
         if (!$maxage_force && $thisfile =~ m!^cache/([a-z]+)-! && defined($cache_life_min{$1}))

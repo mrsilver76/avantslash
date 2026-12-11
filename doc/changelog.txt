@@ -1,3 +1,8 @@
+v4.22 (2026-12-11)
+* Fixed an issue where comments were being blocked by a Cloudflare challenge.
+* Updated the user-agent header to be honest, which fixed an issue with polls.
+* Show an error with a link to Slashdot when comments can't be loaded
+
 v4.21 (2026-10-03)
 * Rewrote the workaround for Slashdot's broken UTF-8 handling, removing the lookup table for a more robust solution which shouldn't need ongoing maintenance.
 * Some dead comments removed and the code has been reformatted with perltidy.

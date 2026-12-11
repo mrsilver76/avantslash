@@ -4,9 +4,12 @@
 
 _A lightweight proxy that converts content from [slashdot.org](http://slashdot.org) (and [soylentnews.org](http://soylentnews.org)) into a faster, optimised experience for viewing on mobile devices._
 
+> [!WARNING]
+> **Avantslash is fully working today.** However, Slashdot is increasingly putting its pages behind Cloudflare, so expect parts of this to stop working - possibly for good...
+
 ## Why?
 
-Despite making improvements over the last 15 years, there are a number of issues with the Slashdot mobile site:
+Despite making improvements over the last 15-20 years, there are a number of unresolved issues with the Slashdot mobile site:
 
  * It uses a gray-on-gray color scheme with poor readability under daylight conditions.
  * A lot of screen real-estate is wasted on empty space.
